@@ -1,0 +1,104 @@
+// Goal: Detect NemesIIS (CVE-2026-142748), IIS2Bleed (CVE-2026-145705), and RCE probes on cloudflare_waf_raw with OWA Safe Links path normalization
+config case_sensitive = false
+| dataset = cloudflare_waf_raw
+| filter (ClientRequestURI != null or ClientRequestPath != null)
+| fields ClientRequestHost, ClientRequestPath, ClientRequestURI, ClientRequestMethod, ClientRequestProtocol, ClientRequestUserAgent, ClientIP, ClientASN, JA4, BotScore, WAFRCEAttackScore, EdgeResponseStatus, OriginResponseStatus, SecurityActions
+| alter full_uri = trim(coalesce(ClientRequestURI, ClientRequestPath)),
+        clean_path = trim(arrayindex(split(coalesce(ClientRequestURI, ClientRequestPath), "?"), 0))
+| filter full_uri != "" and clean_path != ""
+// Stage A: Define path_len and base path/URI/protocol conditions (referencing only fields from prior stages)
+| alter path_len = len(clean_path),
+        cond_path_gadget = if(
+            clean_path in (
+                "*/(s(*",
+                "*/(x(*",
+                "*/(f(*",
+                "*/(a(*",
+                "*/.../*",
+                "*winsxs*",
+                "*aspnet_webadmin*",
+                "*web~1.con*",
+                "*%5c..*"
+            ) or clean_path contains "..",
+            true,
+            false
+        ),
+        cond_uri_breakout = if(
+            full_uri in (
+                "*%5c..*",
+                "*..?%5c*",
+                "*..?\\*",
+                "*..?/*",
+                "*..?%2f*",
+                "*%e2%80%9c*",
+                "*%e2%80%9d*",
+                "*%e2%80%a8*",
+                "*%e2%80%a9*"
+            ),
+            true,
+            false
+        ),
+        cond_iis2bleed = if(
+            ClientRequestProtocol in ("HTTP/2", "HTTP/3")
+            and EdgeResponseStatus in (206, 416)
+            and BotScore >= 1 and BotScore <= 29,
+            true,
+            false
+        )
+// Stage B: Reference path_len from Stage A to compute cond_long_path and is_clean_owa_redirect
+| alter cond_long_path = if(path_len > 259, true, false),
+        is_clean_owa_redirect = if(
+            clean_path in ("/owa/redir.aspx", "/owa/auth/redir.aspx")
+            and (ClientRequestMethod = null or ClientRequestMethod in ("GET", "HEAD", "OPTIONS"))
+            and (full_uri contains "safelinks.protection.outlook.com" or full_uri contains "url=https%3a%2f%2f" or full_uri contains "url=http%3a%2f%2f")
+            and cond_path_gadget = false
+            and cond_uri_breakout = false
+            and path_len <= 259,
+            true,
+            false
+        )
+// Stage C: Reference is_clean_owa_redirect from Stage B
+| alter cond_ml_rce = if(
+            is_clean_owa_redirect = false
+            and WAFRCEAttackScore >= 1 and WAFRCEAttackScore <= 15
+            and ((BotScore >= 1 and BotScore <= 29) or ClientRequestMethod = "POST" or OriginResponseStatus >= 500),
+            true,
+            false
+        )
+| filter is_clean_owa_redirect = false
+    and (
+        cond_path_gadget = true
+        or cond_uri_breakout = true
+        or cond_long_path = true
+        or cond_iis2bleed = true
+        or cond_ml_rce = true
+    )
+| alter detection_reason = if(
+            cond_path_gadget = true, "1_NemesIIS_Path_Gadget_Or_8.3",
+            if(cond_uri_breakout = true, "2_NemesIIS_Unicode_Or_Backslash_Breakout",
+            if(cond_long_path = true, "3_NemesIIS_Path_Length_Over_259",
+            if(cond_iis2bleed = true, "4_IIS2Bleed_HTTP2_3_Range_Anomaly",
+            "5_Cloudflare_ML_RCE_Score")))
+        ),
+        outcome_tier = if(
+            OriginResponseStatus in (200, 301, 302, 500, 502, 520), "1_IR_CRITICAL_Payload_Executed_Or_Errored_On_Origin",
+            if(OriginResponseStatus in (206, 416) or (clean_path contains "web~1.con" and OriginResponseStatus = 404), "2_IR_HIGH_IIS2Bleed_Memory_Read_Sequence",
+            if(OriginResponseStatus != null and OriginResponseStatus != 0, "3_IR_MEDIUM_Reached_Origin_Other_Status",
+            "4_IOC_HARVEST_Blocked_At_Cloudflare_Edge"))
+        ),
+        ioc_confidence = if(
+            cond_path_gadget = true or cond_uri_breakout = true or cond_long_path = true, "HIGH_DETERMINISTIC_IOC",
+            "MEDIUM_BEHAVIORAL_REVIEW_FIRST"
+        )
+| comp count() as req_count,
+       values(detection_reason) as matched_signatures,
+       max(path_len) as max_path_len,
+       values(OriginResponseStatus) as origin_statuses,
+       values(EdgeResponseStatus) as edge_statuses,
+       values(SecurityActions) as waf_actions,
+       min(BotScore) as min_bot_score,
+       min(WAFRCEAttackScore) as min_rce_score,
+       values(clean_path) as sample_clean_paths,
+       values(full_uri) as sample_uris
+       by outcome_tier, ioc_confidence, ClientRequestHost, ClientIP, ClientASN, JA4, ClientRequestUserAgent
+| sort asc outcome_tier, asc ioc_confidence, asc min_rce_score, desc req_count
